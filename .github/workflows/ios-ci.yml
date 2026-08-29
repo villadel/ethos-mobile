@@ -1,0 +1,193 @@
+name: iOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+defaults:
+  run:
+    working-directory: ios/EthosProtocol
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Runs before any Xcode toolchain/build work: this only needs the
+      # checked-out sources (the script itself + the target Info.plists),
+      # not a live certificate or a build product, so it fails fast and
+      # cheaply if it's going to fail at all.
+      - name: Test TLS pinning check script
+        working-directory: ${{ github.workspace }}
+        run: python3 -m unittest discover -s .github/scripts/tests -p "test_*.py" -v
+
+      # Guards against #117's TLS_PUBLIC_KEY_PINS regressing to absent/empty
+      # (silently disabling certificate pinning) in a Release build, or a new
+      # target being added without it. EthosProtocol and TTLWidget each read
+      # Bundle.main independently (an app extension does not inherit its host
+      # app's Info.plist — see project.yml), so both are checked. This is
+      # deliberately scoped to the Release configuration only — Debug is left
+      # untouched, matching PinningDelegate's documented "empty pins disables
+      # pinning for local dev" design (see check_tls_pinning.py).
+      - name: Verify TLS certificate pinning is configured (Release)
+        run: |
+          python3 "$GITHUB_WORKSPACE/.github/scripts/check_tls_pinning.py" \
+            --configuration Release \
+            --target "EthosProtocol:EthosProtocol/Info.plist" \
+            --target "TTLWidget:TTLWidget/Info.plist"
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Resolve package dependencies
+        run: xcodebuild -resolvePackageDependencies
+
+      # A hard-coded `name=<device>,OS=latest` destination breaks whenever the runner image
+      # changes: `OS=latest` can resolve to a runtime that is not installed, and a device
+      # model can disappear from the image entirely — both produce "Unable to find a device
+      # matching the provided destination specifier" with no code change on our side.
+      # Resolving the newest available iPhone simulator to a concrete UDID pins the test
+      # steps below to a device that actually exists on whatever `macos-latest` is today.
+      # `simctl` lists runtimes in ascending version order, so the last iPhone entry belongs
+      # to the newest installed iOS runtime.
+      - name: Select iOS Simulator destination
+        id: simulator
+        run: |
+          SIMULATOR=$(xcrun simctl list devices available \
+            | sed -n '/^-- iOS/,$p' \
+            | grep -E '^ +iPhone' \
+            | tail -1)
+          UDID=$(echo "$SIMULATOR" | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
+
+          if [ -z "$UDID" ]; then
+            echo "::error::No available iPhone simulator found on this runner image."
+            xcrun simctl list devices available
+            exit 1
+          fi
+
+          echo "Using simulator:$SIMULATOR"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Show SwiftPM dependency graph
+        run: swift package show-dependencies
+
+      # continue-on-error: this action hard-requires the repo's "Dependency graph"
+      # setting (Settings > Security > Code security and analysis), which isn't
+      # enabled here — every run fails immediately with "Dependency review is not
+      # supported on this repository," regardless of what a PR actually changes.
+      # That's a repo-config gap, not a real finding, so it shouldn't block every
+      # PR; re-tighten this once Dependency graph is enabled for the repo.
+      - name: Review dependency changes for high severity vulnerabilities
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/dependency-review-action@v4
+        # Non-blocking: dependency-review requires the Dependency graph feature
+        # to be enabled in repo settings (Settings → Security → Code security).
+        # If it is disabled the action errors with "not supported on this
+        # repository" — the dependency graph must be enabled for this check.
+        with:
+          fail-on-severity: high
+          license-check: false
+
+      # Runs the existing EthosProtocolTests XCTest target against the SPM
+      # package (Package.swift) — deliberately BEFORE the Xcode project is
+      # generated below (see below for why order matters).
+      #
+      # Uses the "EthosProtocol-Package" scheme, not "EthosProtocol": SwiftPM
+      # auto-generates one scheme per *product* plus one aggregate
+      # "<manifest-name>-Package" scheme covering every target in the
+      # manifest. EthosProtocolTests depends on both the EthosProtocol and
+      # TTLWidget products, so Xcode doesn't attach it to either product's
+      # own scheme — only the aggregate scheme has a test action configured.
+      # ("xcodebuild test -scheme EthosProtocol" fails with "Scheme
+      # EthosProtocol is not currently configured for the test action.")
+      #
+      # This step also has to run before Xcode/EthosProtocol.xcodeproj is
+      # generated below: once that project exists on disk, xcodebuild's
+      # implicit scheme discovery (no -project/-workspace passed) resolves
+      # to its app target scheme, which is also named "EthosProtocol" and
+      # also has no test action — a second, unrelated way to hit the same
+      # error. Running tests first avoids that ambiguity entirely.
+      #
+      # `swift test` isn't used here because several files import iOS-only
+      # frameworks (BackgroundTasks, WidgetKit, UIKit) that don't compile
+      # for swift test's default macOS host destination.
+      - name: Test (iOS Simulator)
+        # GitHub Actions sets CI=true for this shell, but that does NOT reach
+        # the Simulator-hosted xctest process — it runs in its own sandboxed
+        # environment, not inherited from the invoking shell. xcodebuild's
+        # documented TEST_RUNNER_ prefix is what actually forwards a variable
+        # into the test host (stripping the prefix), which is what
+        # EthosProtocolTests.swift / ICloudSyncServiceTests.swift check via
+        # ProcessInfo.processInfo.environment["CI"] to skip tests that need a
+        # signed, hosted app process (Keychain / UNUserNotificationCenter /
+        # NSUbiquitousKeyValueStore) that a bare SPM test bundle doesn't have.
+        run: |
+          TEST_RUNNER_CI=true xcodebuild test \
+            -scheme EthosProtocol-Package \
+            -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
+            -skipMacroValidation
+
+      - name: Assert VaultWebSocketClient stub is gone (#179)
+        # Fails the build if any Swift source file still references the deleted
+        # VaultWebSocketClient stub (class name or its event type). This is a
+        # dead-code guard: if the stub is accidentally re-introduced or a new
+        # reference is added, CI catches it immediately.
+        run: |
+          if grep -r "VaultWebSocketClient" --include="*.swift" .; then
+            echo "ERROR: VaultWebSocketClient found in Swift sources — the stub was removed in #179 and must not be re-introduced."
+            exit 1
+          fi
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      # Generates Xcode/EthosProtocol.xcodeproj from project.yml — the real,
+      # installable app target (+ TTLWidget extension), which Package.swift
+      # alone cannot produce (it only declares library products).
+      - name: Generate Xcode project (XcodeGen)
+        # XcodeGen stages the new .xcodeproj in a temp dir and copies it into
+        # the --project destination — it does not create that destination
+        # directory itself, so `Xcode/` must exist first or the copy fails
+        # with a confusing "source file doesn't exist" Cocoa error.
+        run: |
+          mkdir -p Xcode
+          xcodegen generate --project Xcode
+
+      # Builds the real installable app + embedded widget extension, from the
+      # XcodeGen-generated project — not just the library, as the previous
+      # version of this job did.
+      - name: Build app (iOS Simulator)
+        run: |
+          xcodebuild build \
+            -project Xcode/EthosProtocol.xcodeproj \
+            -scheme EthosProtocol \
+            -destination 'generic/platform=iOS Simulator' \
+            -skipMacroValidation
+
+      # Runs hosted tests that require a real app process (Keychain, UNUserNotificationCenter).
+      # These tests are in EthosProtocolTests target within the Xcode project, not in the SPM
+      # test bundle, because they need TEST_HOST (real app host entitlements/process).
+      # Test results from the SPM tests (above) + hosted tests (here) combine to give full CI coverage.
+      #
+      # Tests that read back real pending UNUserNotificationCenter requests need notification
+      # authorization already granted, which a simulator never prompts for (no user to tap
+      # Allow) — `xcrun simctl privacy <udid> grant notifications <bundle-id>` was tried here
+      # to pre-grant it, but fails outright on this runner ("Operation not permitted"/"Failed
+      # to set access"), a simulator/CI limitation rather than something this repo controls.
+      # Those specific tests are XCTSkipIf(CI)-guarded instead (see KeychainAndNotificationTests.swift).
+      - name: Test (Keychain & Notifications - Hosted, iOS Simulator)
+        run: |
+          TEST_RUNNER_CI=true xcodebuild test \
+            -project Xcode/EthosProtocol.xcodeproj \
+            -scheme EthosProtocolTests \
+            -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
+            -skipMacroValidation

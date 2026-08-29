@@ -1,0 +1,143 @@
+# XcodeGen spec for EthosProtocol.
+#
+# This generates the real, installable .xcodeproj (app target + WidgetKit
+# extension) that the hand-maintained Package.swift cannot produce on its
+# own (SwiftUI `@main App` needs to be compiled into an executable app
+# target, not linked in as an SPM library product).
+#
+# Usage:
+#   brew install xcodegen   # macOS, e.g. on a GitHub Actions macos-latest runner
+#   cd ios/EthosProtocol
+#   xcodegen generate --project Xcode
+#   open Xcode/EthosProtocol.xcodeproj
+#
+# NOTE: the generated project is deliberately written to a `Xcode/`
+# subdirectory (via `--project Xcode`) rather than next to Package.swift.
+# Keeping this directory free of an .xcodeproj means `xcodebuild`/`swift test`
+# invocations that rely on implicit SPM package discovery (i.e. that don't
+# pass -project/-workspace) keep resolving unambiguously to Package.swift,
+# so the existing `EthosProtocolTests` XCTest target keeps working exactly
+# as it did before this file existed. See ios-ci.yml and the root README
+# for how the two build systems (SPM for tests, Xcode project for the real
+# app + widget) are kept side by side.
+
+name: EthosProtocol
+
+configs:
+  Debug: debug
+  Release: release
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    # TODO(team): set your Apple Developer Team ID before building/archiving,
+    # either here or by picking a team in Xcode's Signing & Capabilities tab
+    # for each target. Find it at https://developer.apple.com/account/#/membership.
+    # Deliberately left blank — do NOT fill this in with a placeholder/fake ID.
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  EthosProtocol:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources/App
+      - path: Sources/Models
+      - path: Sources/Services
+      - path: Sources/ViewModels
+      - path: Sources/Views
+    info:
+      # INFOPLIST_FILE and CODE_SIGN_ENTITLEMENTS are both plain SRCROOT-
+      # relative build settings. SRCROOT is the generated .xcodeproj's own
+      # directory (Xcode/, via --project Xcode), one level below where this
+      # file actually lives, so both need an explicit ../ to resolve.
+      path: ../EthosProtocol/Info.plist
+    entitlements:
+      path: ../EthosProtocol/EthosProtocol.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ethosprotocol
+        PRODUCT_NAME: EthosProtocol
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - target: TTLWidget
+        embed: true
+        codeSign: true
+
+  # WidgetKit extension. Its Swift files (Sources/Widget/TTLWidget.swift) call
+  # APIClient.shared.listVaults() and reference the Vault model directly, with
+  # no `import EthosProtocol` — i.e. the code was written assuming Models and
+  # Services compile as part of the *same module* as the widget, not as a
+  # separate importable library (there's no framework product in this native
+  # project the way there was with the old Package.swift library products).
+  # So — deliberately deviating from "sources: Sources/Widget only" — this
+  # target also compiles Sources/Models plus the specific Services files it
+  # needs directly (dual target membership with the app target, which is a
+  # normal/supported Xcode pattern) so it builds standalone. See the sources
+  # list below for exactly which Services files and why.
+  TTLWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources/Widget
+      - path: Sources/Models
+      # Only the specific Services files TTLWidget.swift's APIClient.listVaults()
+      # call transitively needs (verified by grep) — NOT the whole Services
+      # directory. NotificationService.swift (UIApplication.shared) and
+      # BackgroundRefreshService.swift (BGTaskScheduler) use app-only APIs
+      # that are unavailable when compiled into an app-extension target and
+      # fail to build; BiometricService/PasskeyService/UniversalLinkRouter/
+      # ICloudSyncService are simply unused here.
+      - path: Sources/Services/APIClient.swift
+      - path: Sources/Services/KeychainService.swift
+      - path: Sources/Services/OfflineSupport.swift
+      # APIClient.execute() retries idempotent GET requests through withRetry(),
+      # defined here.
+      - path: Sources/Services/RetryPolicy.swift
+      # APIClient.decode() logs decode failures through this.
+      - path: Sources/Services/DecodingFailureLogger.swift
+      # APIClient's private convenience init() builds its URLSession with a
+      # PinningDelegate, defined here.
+      - path: Sources/Services/CertificatePinning.swift
+    info:
+      # See the EthosProtocol target's info.path comment above.
+      path: ../TTLWidget/Info.plist
+    entitlements:
+      path: ../TTLWidget/TTLWidget.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ethosprotocol.TTLWidget
+        PRODUCT_NAME: TTLWidget
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: true
+
+  EthosProtocolTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests/HostedTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ethosprotocol.tests
+        PRODUCT_NAME: EthosProtocolTests
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/EthosProtocol.app/EthosProtocol
+        BUNDLE_LOADER: $(TEST_HOST)
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: EthosProtocol
+
+# The SPM-based test bundle (Package.swift) remains the primary test target for
+# fast unit tests that don't require a real app host process (model tests, service
+# mocks, etc). The hosted EthosProtocolTests target above is used only for tests
+# that require real Keychain access (KeychainService) or UNUserNotificationCenter
+# (NotificationService/BackgroundRefreshService), which are skipped from CI in the
+# SPM bundle due to "no host app" limitations. Both test bundles coexist and are
+# run in CI — see ios-ci.yml for how they're orchestrated.
